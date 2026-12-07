@@ -1,0 +1,8 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "4.27",
+    "Description": "Editor-only authoring project for the Pod Landing Countdown Blueprint prototype.",
+    "Modules": [
+        { "Name": "FSD", "Type": "Runtime", "LoadingPhase": "Default" }
+    ]
+}
