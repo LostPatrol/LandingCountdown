@@ -120,3 +120,117 @@ void CheckHologram(UClass* MarkerClass)
     World->DestroyWorld(false);
     UE_LOG(LogTemp, Display, TEXT("PLC_HOLOGRAM_VERIFIED digits, clearance, shared 360-degree phase, live material/UMG tint, independent point light, beacon teardown"));
 }
+
+// Reproduce the expanded pod routes with stock asset names, curve endpoints, and material tints.
+void CheckAdditionalPods(UClass* ObserverClass, const FHologramClasses& Visuals)
+{
+    struct FCase
+    {
+        const TCHAR* Pod;
+        const TCHAR* Beacon;
+        int32 Seconds;
+        FLinearColor Tint;
+    };
+    // Use the stock curve endpoints and the visible hologram materials' Tint values.
+    const FCase Cases[] = {
+        { TEXT("BP_ResonanceScannerPod_C"), TEXT("BP_ScannerPod_Beacon_C"), 15, FLinearColor(1, 0.083333f, 0) },
+        { TEXT("BP_SupplyPod_Spawn_C"), TEXT("BP_SupplyPod_Spawn_Beacon_C"), 6, FLinearColor(0.102079f, 1, 0) },
+        { TEXT("BP_LiftPod_C"), TEXT("BP_RocketAttachmentPodBeacon_C"), 15, FLinearColor(1, 0.083333f, 0) },
+        { TEXT("BP_RockCrackerPod_C"), TEXT("BP_RockCrackerPod_Beacon_C"), 15, FLinearColor(1, 0.083333f, 0) },
+        { TEXT("BP_CleanupPod_C"), TEXT("BP_CleanupPod_Beacon_C"), 10, FLinearColor(0, 1, 0.583333f) },
+        { TEXT("BP_CleanupPod_WalkingPlagueHeart_C"), TEXT("BP_CleanupPod_Beacon_WalkingPlagueheart_C"), 10, FLinearColor(0, 1, 0.583333f) },
+        { TEXT("BP_ExpeniteSamplePod_C"), TEXT("BP_SamplePod_Beacon_C"), 15, FLinearColor(1, 0.083333f, 0) },
+        { TEXT("BP_ExplosiveBarrelDispenser_Platform_C"), TEXT("BP_BarrelDispenserBeacon_C"), 15, FLinearColor(1, 0, 0.046042f) },
+        { TEXT("BP_MorkiteExtractorPod_C"), TEXT("BP_MorkiteExtractorPod_Beacon_C"), 15, FLinearColor(1, 0.083333f, 0) },
+    };
+    auto* World = UWorld::CreateWorld(EWorldType::Game, false);
+    World->InitializeActorsForPlay(FURL());
+    World->SetGameState(World->SpawnActor<AGameStateBase>());
+    auto* Observer = World->SpawnActor<AActor>(ObserverClass);
+    Observer->DispatchBeginPlay();
+    auto* Poll = Observer->FindFunctionChecked(TEXT("PollLanding"));
+    Observer->ProcessEvent(Poll, nullptr);
+
+    auto* Plane = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+    auto* Material = LoadObject<UMaterial>(nullptr, *(FString(Mount) + HologramMaterial + TEXT(".") + HologramMaterial));
+    TArray<ARessuplyPod*> Pods;
+    TArray<USceneComponent*> Rotors;
+    for (const auto& Case : Cases)
+    {
+        // Leave a closer generic beacon at each target and put the matching beacon slightly off-center.
+        const FVector Target(600.0f + Pods.Num() * 450.0f, 0.0f, 0.0f);
+        FActorSpawnParameters Params;
+        Params.Name = FName(*(FString(Case.Pod) + TEXT("_Check")));
+        auto* Pod = World->SpawnActor<ARessuplyPod>(ARessuplyPod::StaticClass(), Target, FRotator::ZeroRotator, Params);
+        Pod->TargetLocation = Target;
+        Pod->State = ERessuplyPodState::Dropping;
+        Pod->TargetDropTime = Case.Seconds;
+        Pod->DropCurve = NewObject<UCurveFloat>(Pod);
+        Pod->DropCurve->FloatCurve.AddKey(0.0f, 0.0f);
+        Pod->DropCurve->FloatCurve.AddKey(Case.Seconds, 1.0f);
+        Pods.Add(Pod);
+
+        World->SpawnActor<AActor>(Visuals.SupplyBeacon, Target, FRotator::ZeroRotator);
+    }
+
+    // Advance the fixture in short steps and drive progress from the world clock after tick clamping.
+    constexpr int32 SampleSteps = 5;
+    constexpr float StepSeconds = 0.10f;
+    Observer->ProcessEvent(Poll, nullptr);
+    const float Start = World->GetTimeSeconds();
+    for (int32 Step = 0; Step < SampleSteps; ++Step) { World->Tick(LEVELTICK_All, StepSeconds); }
+    const float Progress = World->GetTimeSeconds() - Start;
+    check(Progress >= 0.4f && Progress < 1.0f);
+    for (auto* Pod : Pods) { Pod->ServerDropProgress = Progress; }
+    Observer->ProcessEvent(Poll, nullptr);
+
+    // The stock signals may replicate later than the pods. Generic decoys must stay unused.
+    int32 WaitingMarkers = 0;
+    for (TActorIterator<AActor> It(World, Visuals.Marker); It; ++It)
+    {
+        check(It->IsHidden() && !It->GetRootComponent()->GetAttachParent());
+        ++WaitingMarkers;
+    }
+    check(WaitingMarkers == UE_ARRAY_COUNT(Cases));
+    for (const auto& Case : Cases)
+    {
+        FActorSpawnParameters Params;
+        Params.Name = FName(*(FString(Case.Beacon) + TEXT("_Check")));
+        const FVector Location = Pods[Rotors.Num()]->TargetLocation + FVector(24.0f, 0, 0);
+        auto* Beacon = World->SpawnActor<AActor>(Visuals.SupplyBeacon, Location, FRotator::ZeroRotator, Params);
+        auto* Rotor = CastChecked<USceneComponent>(CheckedObjectField(Visuals.SupplyBeacon, TEXT("RotatingScene"))
+            ->GetObjectPropertyValue_InContainer(Beacon));
+        auto* Mesh = CastChecked<UStaticMeshComponent>(CheckedObjectField(Visuals.SupplyBeacon, TEXT("Mesh_Hologram1"))
+            ->GetObjectPropertyValue_InContainer(Beacon));
+        Mesh->SetStaticMesh(Plane);
+        Mesh->SetRelativeRotation(FRotator(90, -90, 0));
+        Mesh->CreateDynamicMaterialInstance(0, Material)->SetVectorParameterValue(TEXT("Tint"), Case.Tint);
+        Rotors.Add(Rotor);
+    }
+    Observer->ProcessEvent(Poll, nullptr);
+    TSet<int32> Checked;
+    for (TActorIterator<AActor> It(World, Visuals.Marker); It; ++It)
+    {
+        auto* MarkerActor = *It;
+        const int32 Index = Rotors.IndexOfByKey(MarkerActor->GetRootComponent()->GetAttachParent());
+        check(Index != INDEX_NONE && !Checked.Contains(Index));
+        Checked.Add(Index);
+        const auto& Case = Cases[Index];
+        if (!MarkerActor->HasActorBegunPlay()) { MarkerActor->DispatchBeginPlay(); }
+        MarkerActor->Tick(1.0f / 60.0f);
+        check(!MarkerActor->IsHidden());
+        auto* Text = CastChecked<UTextRenderComponent>(CheckedObjectField(Visuals.Marker, TEXT("FrontDigits"))
+            ->GetObjectPropertyValue_InContainer(MarkerActor));
+        checkf(Text->Text.ToString() == FString::FromInt(Case.Seconds), TEXT("Unexpected countdown for %s: %s"),
+            Case.Pod, *Text->Text.ToString());
+        auto* MID = CastChecked<UMaterialInstanceDynamic>(Text->GetMaterial(0));
+        check(MID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(Case.Tint));
+        UE_LOG(LogTemp, Display, TEXT("PLC_POD_VERIFIED %s %s %d"), Case.Pod, Case.Beacon, Case.Seconds);
+    }
+    check(Checked.Num() == UE_ARRAY_COUNT(Cases));
+    for (auto* Pod : Pods) { Pod->State = ERessuplyPodState::Landed; }
+    Observer->ProcessEvent(Poll, nullptr);
+    TActorIterator<AActor> Remaining(World, Visuals.Marker);
+    check(!Remaining);
+    World->DestroyWorld(false);
+}

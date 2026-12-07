@@ -11,6 +11,7 @@
 #include "Components/TextRenderComponent.h"
 #include "Components/WidgetComponent.h"
 #include "Engine/Blueprint.h"
+#include "EngineUtils.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/SaveGame.h"
 #include "HAL/FileManager.h"
@@ -428,6 +429,7 @@ UBlueprint* Generate(bool bCheckHologram)
     auto* Beacons = SampleBeacons(Probe, Pods, Beacon->GeneratedClass);
     Flush(Probe, SampleBeacons(Probe, Beacons, FuelBeacon->GeneratedClass));
     Save(Blueprint);
+    if (bCheckHologram) { CheckAdditionalPods(Blueprint->GeneratedClass, Visuals); }
     return Blueprint;
 }
 

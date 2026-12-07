@@ -14,6 +14,27 @@ struct FHologramClasses
     UClass* FuelBeacon;
 };
 
+// Match drops with distinct beacon subclasses, even when several signals share a landing area.
+struct FBeaconRoute
+{
+    const TCHAR* Pod;
+    const TCHAR* Beacon;
+};
+
+// Pair stock pod and beacon prefixes so nearby drops cannot borrow each other's projection.
+constexpr FBeaconRoute AdditionalRoutes[] = {
+    { TEXT("BP_ResonanceScannerPod_C"), TEXT("BP_ScannerPod_Beacon_C") },
+    { TEXT("BP_SupplyPod_Spawn_C"), TEXT("BP_SupplyPod_Spawn_Beacon_C") },
+    { TEXT("BP_LiftPod_C"), TEXT("BP_RocketAttachmentPodBeacon_C") },
+    { TEXT("BP_RockCrackerPod_C"), TEXT("BP_RockCrackerPod_Beacon_C") },
+    { TEXT("BP_CleanupPod_C"), TEXT("BP_CleanupPod_Beacon_C") },
+    { TEXT("BP_CleanupPod_WalkingPlagueHeart_C"), TEXT("BP_CleanupPod_Beacon_WalkingPlagueheart_C") },
+    { TEXT("BP_ExpeniteSamplePod_C"), TEXT("BP_SamplePod_Beacon_C") },
+    // The event drops the platform carrying the bomb dispenser.
+    { TEXT("BP_ExplosiveBarrelDispenser_Platform_C"), TEXT("BP_BarrelDispenserBeacon_C") },
+    { TEXT("BP_MorkiteExtractorPod_C"), TEXT("BP_MorkiteExtractorPod_Beacon_C") },
+};
+
 // Declare the names used by the cooked stock SCS. The placeholder packages are never shipped.
 void AddBeaconComponents(UBlueprint* Beacon, bool bFuel)
 {
@@ -204,6 +225,8 @@ void BuildTintUpdate(UEdGraph* Graph, UEdGraphPin* Start)
     auto* Tint = Call(Graph, UMaterialInstanceDynamic::StaticClass(), TEXT("SetVectorParameterValue"), Pin(ReadTint, TEXT("then")), TextMID);
     Pin(Tint, TEXT("ParameterName"))->DefaultValue = TEXT("Tint");
     Wire(Out(ReadTint), Tint, TEXT("Value"));
+    auto* Show = Call(Graph, AActor::StaticClass(), TEXT("SetActorHiddenInGame"), Pin(Tint, TEXT("then")));
+    Pin(Show, TEXT("bNewHidden"))->DefaultValue = TEXT("false");
 
     UpdateWidgetTint(Graph, Pin(FromMesh, TEXT("else")), TextMID);
 }
@@ -250,8 +273,26 @@ UBlueprint* GenerateMarker(UMaterial* Material)
     return Blueprint;
 }
 
-// Look for the nearest valid beacon of the matching family within the target radius.
-void FindBeacon(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Target, UClass* Family)
+// Select the stock beacon subclass prefix for a specifically routed pod.
+UEdGraphPin* ExpectedBeacon(UEdGraph* Graph, UEdGraphPin* PodName)
+{
+    auto* Prefix = Out(Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("MakeLiteralString")));
+    for (const auto& Route : AdditionalRoutes)
+    {
+        auto* Matches = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
+        Wire(PodName, Matches, TEXT("SourceString"));
+        Pin(Matches, TEXT("InPrefix"))->DefaultValue = Route.Pod;
+        auto* Select = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectString"));
+        Wire(Out(Matches), Select, TEXT("bPickA"));
+        Pin(Select, TEXT("A"))->DefaultValue = Route.Beacon;
+        Wire(Prefix, Select, TEXT("B"));
+        Prefix = Out(Select);
+    }
+    return Prefix;
+}
+
+// Look for the nearest beacon of the matching family and optional subclass within the target radius.
+void FindBeacon(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Target, UClass* Family, UEdGraphPin* Prefix = nullptr)
 {
     auto* Loop = Actors(Graph, Exec, Family);
     auto* Beacon = Pin(Loop, TEXT("Array Element"));
@@ -259,8 +300,18 @@ void FindBeacon(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Target, UClass*
     auto* Distance = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("Vector_DistanceSquared"));
     Wire(Target, Distance, TEXT("V1"));
     Wire(Location, Distance, TEXT("V2"));
-    auto* Closer = Branch(Graph, Pin(Loop, TEXT("LoopBody")),
-        Math(Graph, TEXT("Less_FloatFloat"), Out(Distance), Read(Graph, TEXT("NearestBeaconDistSquared"))));
+    auto* Candidate = Pin(Loop, TEXT("LoopBody"));
+    if (Prefix)
+    {
+        auto* Matches = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
+        Wire(Name(Graph, Beacon), Matches, TEXT("SourceString"));
+        Wire(Prefix, Matches, TEXT("InPrefix"));
+        auto* Length = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Len"));
+        Wire(Prefix, Length, TEXT("S"));
+        auto* Unrestricted = Math(Graph, TEXT("EqualEqual_IntInt"), Out(Length), nullptr, TEXT("0"));
+        Candidate = Pin(Branch(Graph, Candidate, Math(Graph, TEXT("BooleanOR"), Unrestricted, Out(Matches))), TEXT("then"));
+    }
+    auto* Closer = Branch(Graph, Candidate, Math(Graph, TEXT("Less_FloatFloat"), Out(Distance), Read(Graph, TEXT("NearestBeaconDistSquared"))));
     auto* Radius = Set(Graph, Pin(Closer, TEXT("then")), TEXT("NearestBeaconDistSquared"), Out(Distance));
     Set(Graph, Radius, TEXT("NearestBeacon"), Beacon);
 }
@@ -282,6 +333,8 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     const FHologramClasses& Visuals)
 {
     auto* Graph = Probe.Graph;
+    auto* PodName = Name(Graph, Pod);
+    auto* RequiredPrefix = ExpectedBeacon(Graph, PodName);
     auto* Run = Sequence(Graph, Exec);
     auto* Existing = Branch(Graph, Pin(Run, TEXT("then_0")), Valid(Graph, Marker(Graph, Pod)));
     auto* Transform = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("MakeTransform"));
@@ -292,7 +345,12 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     Pin(Spawn, TEXT("CollisionHandlingOverride"))->DefaultValue = TEXT("AlwaysSpawn");
     Wire(Out(Transform), Spawn, TEXT("SpawnTransform"));
     Wire(Pin(Existing, TEXT("else")), Spawn, TEXT("execute"));
-    EditMarker(Graph, Pin(Spawn, TEXT("then")), Pod, Out(Spawn));
+    // A specialized marker can arrive before its beacon. Wait to display it in the correct color and phase.
+    auto* PrefixLength = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Len"));
+    Wire(RequiredPrefix, PrefixLength, TEXT("S"));
+    auto* Visibility = Call(Graph, AActor::StaticClass(), TEXT("SetActorHiddenInGame"), Pin(Spawn, TEXT("then")), Out(Spawn));
+    Wire(Math(Graph, TEXT("Greater_IntInt"), Out(PrefixLength), nullptr, TEXT("0")), Visibility, TEXT("bNewHidden"));
+    EditMarker(Graph, Pin(Visibility, TEXT("then")), Pod, Out(Spawn));
 
     auto* Actor = CastTo(Graph, Marker(Graph, Pod), Visuals.Marker);
     auto* Ready = Branch(Graph, Pin(Run, TEXT("then_1")), Valid(Graph, Actor));
@@ -315,11 +373,11 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     Pin(Radius, TEXT("Value"))->DefaultValue = BeaconMatchRadiusSquared;
     auto* Select = Sequence(Graph, Set(Graph, Pin(Reset, TEXT("then")), TEXT("NearestBeaconDistSquared"), Out(Radius)));
     auto* IsFuel = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
-    Wire(Name(Graph, Pod), IsFuel, TEXT("SourceString"));
+    Wire(PodName, IsFuel, TEXT("SourceString"));
     Pin(IsFuel, TEXT("InPrefix"))->DefaultValue = TEXT("BP_Salvage_FuelPod");
     auto* Family = Branch(Graph, Pin(Select, TEXT("then_0")), Out(IsFuel));
     FindBeacon(Graph, Pin(Family, TEXT("then")), Target, Visuals.FuelBeacon);
-    FindBeacon(Graph, Pin(Family, TEXT("else")), Target, Visuals.SupplyBeacon);
+    FindBeacon(Graph, Pin(Family, TEXT("else")), Target, Visuals.SupplyBeacon, RequiredPrefix);
     auto* Beacon = Read(Graph, TEXT("NearestBeacon"));
     auto* Found = Branch(Graph, Pin(Select, TEXT("then_1")), Valid(Graph, Beacon));
     auto* Which = Branch(Graph, Pin(Found, TEXT("then")), Out(IsFuel));
