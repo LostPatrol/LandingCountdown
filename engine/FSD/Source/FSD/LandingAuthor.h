@@ -1,8 +1,16 @@
 // Generate a mission-local probe and filter the registry to its cooked assets.
 #pragma once
 
+#include "Blueprint/UserWidget.h"
 #include "Commandlets/Commandlet.h"
 #include "LandingAuthor.generated.h"
+
+// Provide a concrete user widget for the authoring-only fuel projection check.
+UCLASS()
+class ULandingFuelProjectionFixture : public UUserWidget
+{
+    GENERATED_BODY()
+};
 
 UCLASS()
 class ULandingAuthorCommandlet : public UCommandlet

@@ -3,14 +3,19 @@
 #include "StockPods.h"
 
 #include "AssetRegistry/AssetRegistryState.h"
-#include "Camera/PlayerCameraManager.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/CanvasPanel.h"
+#include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/TextBlock.h"
 #include "Components/TextRenderComponent.h"
+#include "Components/WidgetComponent.h"
 #include "Engine/Blueprint.h"
-#include "Engine/TextRenderActor.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/SaveGame.h"
 #include "HAL/FileManager.h"
 #include "K2Node_CallArrayFunction.h"
+#include "K2Node_BreakStruct.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_DynamicCast.h"
@@ -27,6 +32,7 @@
 #include "Kismet/BlueprintMapLibrary.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetArrayLibrary.h"
+#include "Kismet/KismetMaterialLibrary.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
@@ -35,6 +41,14 @@
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/PackageName.h"
 #include "Misc/Parse.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionFontSampleParameter.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionWorldPosition.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Modules/ModuleManager.h"
 #include "Components/BoxComponent.h"
 #include "Engine/SCS_Node.h"
@@ -43,24 +57,26 @@
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/PlayerStart.h"
 #include "GameFramework/WorldSettings.h"
+#include "UObject/StructOnScope.h"
 
 IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, FSD, "FSD");
 
 namespace
 {
-// Own only the initializer and receipt. The beacon reference resolves against the base game.
+// Own the initializer, marker, material, and receipt. Stock beacons resolve against the base game.
 constexpr TCHAR Mount[] = TEXT("/Game/LandingCountdown/");
 constexpr TCHAR Init[] = TEXT("InitCave");
 constexpr TCHAR Receipt[] = TEXT("SG_LandingTrace");
+constexpr TCHAR HologramMarker[] = TEXT("BP_LandingMarker");
+constexpr TCHAR HologramMaterial[] = TEXT("M_LandingHologram");
 constexpr TCHAR BeaconPackage[] = TEXT("/Game/WeaponsNTools/SupplyPod/BP_SupplyPod_Beacon");
 constexpr TCHAR BeaconName[] = TEXT("BP_SupplyPod_Beacon");
 // Salvage uses a standalone beacon class, outside the resupply beacon hierarchy.
 constexpr TCHAR FuelBeaconPackage[] = TEXT("/Game/GameElements/Objectives/Salvage/BP_SalvageFuelCells_Beacon");
 constexpr TCHAR FuelBeaconName[] = TEXT("BP_SalvageFuelCells_Beacon");
 
-// Polling cadence, marker height in cm and Shipping-safe receipt name.
+// Polling cadence and Shipping-safe receipt name.
 constexpr TCHAR PollPeriod[] = TEXT("0.10");
-constexpr TCHAR MarkerHeight[] = TEXT("0.0,0.0,120.0");
 constexpr TCHAR TraceSlot[] = TEXT("PLC_LandingTrace");
 // Leave enough time for several samples before trusting a replicated progress rate.
 constexpr TCHAR RateSampleWindow[] = TEXT("0.40");
@@ -77,15 +93,21 @@ UBlueprint* Make(UClass* Parent, const FString& Package, const TCHAR* Name)
         UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass());
 }
 
+// Serialize one authored UObject into the matching content package.
+void SaveAsset(UObject* Asset)
+{
+    auto* Package = Asset->GetOutermost();
+    const auto Path = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+    check(UPackage::SavePackage(Package, Asset, RF_Public | RF_Standalone, *Path, GError,
+        nullptr, false, true, SAVE_NoError));
+}
+
 // Compile and serialize the graph before allowing it into the cook.
 void Save(UBlueprint* Blueprint)
 {
     FKismetEditorUtilities::CompileBlueprint(Blueprint);
     checkf(Blueprint->Status != BS_Error, TEXT("Blueprint compilation failed: %s"), *Blueprint->GetName());
-    auto* Package = Blueprint->GetOutermost();
-    const auto Path = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
-    check(UPackage::SavePackage(Package, Blueprint, RF_Public | RF_Standalone, *Path, GError,
-        nullptr, false, true, SAVE_NoError));
+    SaveAsset(Blueprint);
 }
 
 // Use only cooked registry entries owned by this Pak.
@@ -94,7 +116,8 @@ bool FilterRegistry(const FString& Input, const FString& Output)
     TUniquePtr<FArchive> Source(IFileManager::Get().CreateFileReader(*Input));
     FAssetRegistryState Registry;
     if (!Source || !Registry.Load(*Source)) { return false; }
-    TSet<FName> Packages{ FName(*(FString(Mount) + Init)), FName(*(FString(Mount) + Receipt)) };
+    TSet<FName> Packages;
+    for (const auto* Asset : { Init, Receipt, HologramMarker, HologramMaterial }) { Packages.Add(FName(*(FString(Mount) + Asset))); }
     FAssetRegistrySerializationOptions Options;
     Options.bSerializeAssetRegistry = true;
     Options.bSerializePackageData = true;
@@ -242,56 +265,11 @@ UEdGraphPin* SaveFlightSample(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPi
     return Pin(Run, TEXT("then_1"));
 }
 
-// Render a passive, nonreplicated text actor at the pod's stock destination.
-void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin* Target, UEdGraphPin* Label)
-{
-    auto* Graph = Probe.Graph;
-    auto* Offset = Math(Graph, TEXT("Add_VectorVector"), Target, nullptr, MarkerHeight);
-    auto* Run = Sequence(Graph, Exec);
-    auto* Existing = Branch(Graph, Pin(Run, TEXT("then_0")), Valid(Graph, Marker(Graph, Pod)));
-    auto* Transform = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("MakeTransform"));
-    Wire(Offset, Transform, TEXT("Location"));
-    auto* Spawn = Node<UK2Node_SpawnActorFromClass>(Graph);
-    Spawn->AllocateDefaultPins();
-    ClassPin(Spawn, TEXT("Class"), ATextRenderActor::StaticClass());
-    Pin(Spawn, TEXT("CollisionHandlingOverride"))->DefaultValue = TEXT("AlwaysSpawn");
-    Wire(Out(Transform), Spawn, TEXT("SpawnTransform"));
-    Wire(Pin(Existing, TEXT("else")), Spawn, TEXT("execute"));
-    EditMarker(Graph, Pin(Spawn, TEXT("then")), Pod, Out(Spawn));
-
-    auto* TextActor = Marker(Graph, Pod);
-    auto* Camera = Out(Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetPlayerCameraManager")));
-    auto* Ready = Branch(Graph, Pin(Run, TEXT("then_1")), Math(Graph, TEXT("BooleanAND"), Valid(Graph, TextActor), Valid(Graph, Camera)));
-    auto* CameraAt = Out(Call(Graph, APlayerCameraManager::StaticClass(), TEXT("GetCameraLocation"), nullptr, Camera));
-    auto* Look = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("FindLookAtRotation"));
-    Wire(Offset, Look, TEXT("Start"));
-    Wire(CameraAt, Look, TEXT("Target"));
-    auto* Move = Call(Graph, AActor::StaticClass(), TEXT("K2_SetActorLocationAndRotation"), Pin(Ready, TEXT("then")), TextActor);
-    Wire(Offset, Move, TEXT("NewLocation"));
-    Wire(Out(Look), Move, TEXT("NewRotation"));
-
-    auto* GetComponent = Call(Graph, AActor::StaticClass(), TEXT("GetComponentByClass"), nullptr, TextActor);
-    ClassPin(GetComponent, TEXT("ComponentClass"), UTextRenderComponent::StaticClass());
-    auto* Component = CastTo(Graph, Out(GetComponent), UTextRenderComponent::StaticClass());
-    auto* Size = Call(Graph, UTextRenderComponent::StaticClass(), TEXT("SetWorldSize"), Pin(Move, TEXT("then")), Component);
-    Pin(Size, TEXT("Value"))->DefaultValue = TEXT("34.0"); // Readable at the usual beacon viewing distance.
-    auto* Align = Call(Graph, UTextRenderComponent::StaticClass(), TEXT("SetHorizontalAlignment"), Pin(Size, TEXT("then")), Component);
-    Pin(Align, TEXT("Value"))->DefaultValue = TEXT("EHTA_Center");
-    auto* InText = Call(Graph, UKismetTextLibrary::StaticClass(), TEXT("Conv_StringToText"));
-    Wire(Label, InText, TEXT("InString"));
-    auto* SetLabel = Call(Graph, UTextRenderComponent::StaticClass(), TEXT("K2_SetText"), Pin(Align, TEXT("then")), Component);
-    Wire(Out(InText), SetLabel, TEXT("Value"));
-    auto* Expire = Call(Graph, AActor::StaticClass(), TEXT("SetLifeSpan"), Pin(SetLabel, TEXT("then")), TextActor);
-    Pin(Expire, TEXT("InLifespan"))->DefaultValue = TEXT("0.6"); // Also retire markers whose pod disappears.
-    // Read the actual component and transform back so the Shipping receipt covers the draw path.
-    auto* Printed = Call(Graph, UKismetTextLibrary::StaticClass(), TEXT("Conv_TextToString"));
-    Wire(Read(Graph, TEXT("Text"), UTextRenderComponent::StaticClass(), Component), Printed, TEXT("InText"));
-    auto* WorldLocation = Out(Call(Graph, AActor::StaticClass(), TEXT("K2_GetActorLocation"), nullptr, TextActor));
-    Record(Probe, Pin(Expire, TEXT("then")), TEXT("MARKER|"), { Name(Graph, Pod), Position(Graph, WorldLocation), Out(Printed) });
-}
+#include "LandingHologram.inl"
+#include "LandingHologramCheck.inl"
 
 // Sample both waiting and falling pods and record their first terminal state.
-UEdGraphPin* SamplePods(const FProbe& Probe, UEdGraphPin* Exec)
+UEdGraphPin* SamplePods(const FProbe& Probe, UEdGraphPin* Exec, const FHologramClasses& Visuals)
 {
     auto* Graph = Probe.Graph;
     auto* Loop = Actors(Graph, Exec, ARessuplyPod::StaticClass());
@@ -350,8 +328,7 @@ UEdGraphPin* SamplePods(const FProbe& Probe, UEdGraphPin* Exec)
     auto* Seconds = Math(Graph, TEXT("FMax"), Remaining, nullptr, TEXT("1.0"));
     auto* Number = Convert(Graph, TEXT("Conv_IntToString"), TEXT("InInt"), Math(Graph, TEXT("FCeil"), Seconds));
     auto* Label = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectString"));
-    Wire(Join(Graph, Number, nullptr, TEXT(" s")), Label, TEXT("A"));
-    Pin(Label, TEXT("B"))->DefaultValue = TEXT("--");
+    Wire(Number, Label, TEXT("A"));
     Wire(ReadyToShow, Label, TEXT("bPickA"));
 
     auto* Recorded = Record(Probe, Sampled, TEXT("POD|"),
@@ -359,8 +336,8 @@ UEdGraphPin* SamplePods(const FProbe& Probe, UEdGraphPin* Exec)
           Float(Graph, Progress), Float(Graph, End), Float(Graph, Delay), Out(Label), Float(Graph, MeasuredRate) });
     auto* StillInFlight = Branch(Graph, Recorded, Active);
     auto* TargetReady = Math(Graph, TEXT("NotEqual_VectorVector"), Target, nullptr, TEXT("0.0,0.0,0.0"));
-    auto* HasTarget = Branch(Graph, Pin(StillInFlight, TEXT("then")), TargetReady);
-    Draw(Probe, Pin(HasTarget, TEXT("then")), Pod, Target, Out(Label));
+    auto* HasTarget = Branch(Graph, Pin(StillInFlight, TEXT("then")), Math(Graph, TEXT("BooleanAND"), TargetReady, ReadyToShow));
+    Draw(Probe, Pin(HasTarget, TEXT("then")), Pod, Target, Number, Visuals);
     auto* Destroy = Branch(Graph, Pin(StillInFlight, TEXT("else")), Known);
     auto* RemoveActor = Call(Graph, AActor::StaticClass(), TEXT("K2_DestroyActor"), Pin(Destroy, TEXT("then")), Marker(Graph, Pod));
     auto* Removed = EditMarker(Graph, Pin(RemoveActor, TEXT("then")), Pod);
@@ -371,7 +348,7 @@ UEdGraphPin* SamplePods(const FProbe& Probe, UEdGraphPin* Exec)
 }
 
 // Sample the actual local beacon independently, including its time to live and location.
-UEdGraphPin* SampleBeacons(const FProbe& Probe, UEdGraphPin* Exec, UClass* Beacon, bool bHasTimeToLive)
+UEdGraphPin* SampleBeacons(const FProbe& Probe, UEdGraphPin* Exec, UClass* Beacon)
 {
     auto* Graph = Probe.Graph;
     auto* Loop = Actors(Graph, Exec, Beacon);
@@ -379,22 +356,24 @@ UEdGraphPin* SampleBeacons(const FProbe& Probe, UEdGraphPin* Exec, UClass* Beaco
     auto* At = Out(Call(Graph, AActor::StaticClass(), TEXT("K2_GetActorLocation"), nullptr, Actor));
     auto* Age = Out(Call(Graph, AActor::StaticClass(), TEXT("GetGameTimeSinceCreation"), nullptr, Actor));
     auto* LifeSpan = Out(Call(Graph, AActor::StaticClass(), TEXT("GetLifeSpan"), nullptr, Actor));
-    auto* TimeToLive = bHasTimeToLive
-        ? Read(Graph, TEXT("TimeToLive"), Beacon, Actor)
-        : Out(Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("MakeLiteralFloat")));
+    auto* TimeToLive = Out(Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("MakeLiteralFloat"))); // Preserve the legacy receipt column.
     Record(Probe, Pin(Loop, TEXT("LoopBody")), TEXT("BEACON|"),
         { Name(Graph, Actor), Position(Graph, At), Float(Graph, Age), Float(Graph, LifeSpan), Float(Graph, TimeToLive) });
     return Pin(Loop, TEXT("Completed"));
 }
 
 // Set up one local poller on every copy where the loader initializes the mission Pak.
-UBlueprint* Generate()
+UBlueprint* Generate(bool bCheckHologram)
 {
     auto* Beacon = Make(AActor::StaticClass(), BeaconPackage, BeaconName);
-    Member(Beacon, TEXT("TimeToLive"), UEdGraphSchema_K2::PC_Float);
+    AddBeaconComponents(Beacon, false);
     Save(Beacon);
     auto* FuelBeacon = Make(AActor::StaticClass(), FuelBeaconPackage, FuelBeaconName);
+    AddBeaconComponents(FuelBeacon, true);
     Save(FuelBeacon);
+    auto* MarkerBlueprint = GenerateMarker(MakeHologramMaterial());
+    if (bCheckHologram) { CheckHologram(MarkerBlueprint->GeneratedClass); }
+    const FHologramClasses Visuals{ MarkerBlueprint->GeneratedClass, Beacon->GeneratedClass, FuelBeacon->GeneratedClass };
     auto* Trace = Make(USaveGame::StaticClass(), FString(Mount) + Receipt, Receipt);
     Member(Trace, TEXT("Rows"), UEdGraphSchema_K2::PC_String);
     Save(Trace);
@@ -402,6 +381,8 @@ UBlueprint* Generate()
     Member(Blueprint, TEXT("Trace"), UEdGraphSchema_K2::PC_Object, Trace->GeneratedClass);
     Member(Blueprint, TEXT("SavedLength"), UEdGraphSchema_K2::PC_Int);
     Member(Blueprint, TEXT("CurveMaximum"), UEdGraphSchema_K2::PC_Float);
+    Member(Blueprint, TEXT("NearestBeacon"), UEdGraphSchema_K2::PC_Object, AActor::StaticClass());
+    Member(Blueprint, TEXT("NearestBeaconDistSquared"), UEdGraphSchema_K2::PC_Float);
     FEdGraphPinType Map;
     Map.PinCategory = UEdGraphSchema_K2::PC_Object;
     Map.PinSubCategoryObject = AActor::StaticClass();
@@ -443,9 +424,9 @@ UBlueprint* Generate()
         { Convert(Graph, TEXT("Conv_BoolToString"), TEXT("InBool"), IsServer),
           Convert(Graph, TEXT("Conv_IntToString"), TEXT("InInt"), Players(Graph, GameState)) });
     Flush(Probe, Hello);
-    auto* Pods = SamplePods(Probe, Pin(Once, TEXT("else")));
-    auto* Beacons = SampleBeacons(Probe, Pods, Beacon->GeneratedClass, true);
-    Flush(Probe, SampleBeacons(Probe, Beacons, FuelBeacon->GeneratedClass, false));
+    auto* Pods = SamplePods(Probe, Pin(Once, TEXT("else")), Visuals);
+    auto* Beacons = SampleBeacons(Probe, Pods, Beacon->GeneratedClass);
+    Flush(Probe, SampleBeacons(Probe, Beacons, FuelBeacon->GeneratedClass));
     Save(Blueprint);
     return Blueprint;
 }
@@ -471,7 +452,7 @@ int32 ULandingAuthorCommandlet::Main(const FString& Params)
     {
         return FilterRegistry(Input, Output) ? 0 : 1;
     }
-    auto* Blueprint = Generate();
+    auto* Blueprint = Generate(FParse::Param(*Params, TEXT("VerifyHologram")));
     if (FParse::Param(*Params, TEXT("Fixture")))
     {
         const bool bFixtureHost = FParse::Param(*Params, TEXT("FixtureHost"));

@@ -5,6 +5,7 @@ param(
     [string]$EngineRoot = (Join-Path $env:ProgramFiles 'Epic Games\UE_4.27'),
     [string]$BuildRoot,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ReleaseVersion,
+    [switch]$VerifyHologram,
     [switch]$BuildFixture,
     [switch]$FixtureHost
 )
@@ -92,9 +93,13 @@ $generatedLog = Join-Path $run 'generate-editor.log'
 $generateArgs = $common + @('-run=LandingAuthor', "-abslog=$generatedLog")
 if ($BuildFixture) { $generateArgs += '-Fixture' }
 if ($FixtureHost) { $generateArgs += '-FixtureHost' }
+if ($VerifyHologram) { $generateArgs += '-VerifyHologram' }
 Invoke-LandingBuild $editor 'generate' $generateArgs
 if (!(Select-String -LiteralPath $generatedLog -SimpleMatch 'PLC_GENERATED' -Quiet)) {
     throw "Blueprint generation did not finish. See $generatedLog"
+}
+if ($VerifyHologram -and !(Select-String -LiteralPath $generatedLog -SimpleMatch 'PLC_HOLOGRAM_VERIFIED' -Quiet)) {
+    throw "Hologram verification did not finish. See $generatedLog"
 }
 
 $name = 'LandingCountdown'
@@ -113,7 +118,7 @@ Invoke-LandingBuild $editor 'registry' ($common + @('-run=LandingAuthor',
 
 # Exclude the cooked stock-path beacon fixture and all authoring tools.
 $files = [ordered]@{ 'AssetRegistry.bin' = $registry }
-foreach ($asset in 'InitCave','SG_LandingTrace') {
+foreach ($asset in 'InitCave','SG_LandingTrace','BP_LandingMarker','M_LandingHologram') {
     foreach ($extension in 'uasset','uexp') {
         $relative = "Content/$name/$asset.$extension"
         $files[$relative] = Join-Path $cookedRoot $relative
