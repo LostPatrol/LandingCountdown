@@ -143,11 +143,9 @@ UEdGraphPin* CastTo(UEdGraph* Graph, UEdGraphPin* Source, UClass* Class)
     return Result->GetCastResultPin();
 }
 
-// Iterate over the engine's registered instances of the requested class.
-UK2Node_MacroInstance* Actors(UEdGraph* Graph, UEdGraphPin* Exec, UClass* Class)
+// Expand the engine's typed iteration macro for the supplied array.
+UK2Node_MacroInstance* ForEach(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Array)
 {
-    auto* Get = Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetAllActorsOfClass"), Exec);
-    ClassPin(Get, TEXT("ActorClass"), Class);
     auto* Library = LoadObject<UBlueprint>(nullptr, TEXT("/Engine/EditorBlueprintResources/StandardMacros.StandardMacros"));
     check(Library);
     auto** Loop = Library->MacroGraphs.FindByPredicate([](UEdGraph* Item) { return Item->GetFName() == TEXT("ForEachLoop"); });
@@ -155,9 +153,17 @@ UK2Node_MacroInstance* Actors(UEdGraph* Graph, UEdGraphPin* Exec, UClass* Class)
     auto* Result = Node<UK2Node_MacroInstance>(Graph);
     Result->SetMacroGraph(*Loop);
     Result->AllocateDefaultPins();
-    Wire(Pin(Get, TEXT("then")), Result, TEXT("Exec"));
-    Wire(Pin(Get, TEXT("OutActors")), Result, TEXT("Array"));
+    Wire(Exec, Result, TEXT("Exec"));
+    Wire(Array, Result, TEXT("Array"));
     return Result;
+}
+
+// Iterate over the engine's registered instances of the requested class.
+UK2Node_MacroInstance* Actors(UEdGraph* Graph, UEdGraphPin* Exec, UClass* Class)
+{
+    auto* Get = Call(Graph, UGameplayStatics::StaticClass(), TEXT("GetAllActorsOfClass"), Exec);
+    ClassPin(Get, TEXT("ActorClass"), Class);
+    return ForEach(Graph, Pin(Get, TEXT("then")), Pin(Get, TEXT("OutActors")));
 }
 
 // Add an event on the loader's mission actor.

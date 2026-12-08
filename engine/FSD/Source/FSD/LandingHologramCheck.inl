@@ -20,6 +20,9 @@ void CheckBind(AActor* MarkerActor, USceneComponent* Rotor, UPrimitiveComponent*
     {
         CheckedObjectField(Bind, Arg.Key)->SetObjectPropertyValue_InContainer(Params, Arg.Value);
     }
+    auto* Inset = FindFProperty<FFloatProperty>(Bind, TEXT("TopInset"));
+    check(Inset);
+    Inset->SetPropertyValue_InContainer(Params, Mesh ? FCString::Atof(MeshTopInset) : 0.0f);
     MarkerActor->ProcessEvent(Bind, Params);
     check(MarkerActor->GetRootComponent()->GetAttachParent() == Rotor);
 }
@@ -61,9 +64,10 @@ void CheckHologram(UClass* MarkerClass)
     check(StockMID);
     CheckBind(MarkerActor, Rotor, Surface, Surface);
     const auto Relative = MarkerActor->GetRootComponent()->GetRelativeTransform();
-    const auto MinimumZ = Surface->Bounds.GetBox().Max.Z + FCString::Atof(ProjectionGap);
+    const auto VisibleTop = Surface->Bounds.GetBox().Max.Z - Surface->Bounds.BoxExtent.Z * FCString::Atof(MeshTopInset);
+    const auto MinimumZ = VisibleTop + FCString::Atof(ProjectionGap);
     check(FMath::IsNearlyEqual(MarkerActor->GetActorLocation().Z, MinimumZ, 0.05f));
-    check(Front->Bounds.GetBox().Min.Z >= Surface->Bounds.GetBox().Max.Z);
+    check(Front->Bounds.GetBox().Min.Z >= VisibleTop);
 
     // Turn the real parent through a complete revolution without calling the marker's poller.
     const TArray<float> Yaws{ 0.0f, 45.0f, 90.0f, 180.0f, 270.0f, 360.0f };
@@ -75,12 +79,23 @@ void CheckHologram(UClass* MarkerClass)
         check(FVector::DotProduct(Rear->GetForwardVector(), Front->GetForwardVector()) < -0.999f);
     }
 
-    // Use visibly different variants to prove color comes from the current dynamic material.
-    for (const auto& Color : { FLinearColor(1.0f, 0.5f, 0.0f), FLinearColor(0.0f, 0.75f, 1.0f) })
+    // Vary tint and glow to check that both follow the active material.
+    struct FStyleSample
     {
-        StockMID->SetVectorParameterValue(TEXT("Tint"), Color);
+        FLinearColor Tint;
+        float Glow;
+    };
+    const FStyleSample Styles[] = {
+        { FLinearColor(1.0f, 0.5f, 0.0f), 5.0f },
+        { FLinearColor(0.0f, 0.75f, 1.0f), 3.0f },
+    };
+    for (const auto& Style : Styles)
+    {
+        StockMID->SetVectorParameterValue(TEXT("Tint"), Style.Tint);
+        StockMID->SetScalarParameterValue(TEXT("Glow"), Style.Glow);
         MarkerActor->Tick(1.0f / 60.0f);
-        check(MarkerMID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(Color));
+        check(MarkerMID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(Style.Tint));
+        check(FMath::IsNearlyEqual(MarkerMID->K2_GetScalarParameterValue(TEXT("Glow")), Style.Glow));
     }
 
     // Model the stock fuel canvas and vary its text color independently of the point light.

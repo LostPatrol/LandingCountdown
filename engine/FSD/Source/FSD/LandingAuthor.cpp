@@ -4,19 +4,27 @@
 
 #include "AssetRegistry/AssetRegistryState.h"
 #include "Blueprint/WidgetTree.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/CanvasPanel.h"
 #include "Components/PointLightComponent.h"
+#include "Components/PostProcessComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextBlock.h"
 #include "Components/TextRenderComponent.h"
 #include "Components/WidgetComponent.h"
 #include "Engine/Blueprint.h"
+#include "Engine/Canvas.h"
+#include "Engine/Font.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "EngineUtils.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/SaveGame.h"
 #include "HAL/FileManager.h"
 #include "K2Node_CallArrayFunction.h"
 #include "K2Node_BreakStruct.h"
+#include "Blueprint/WidgetBlueprintLibrary.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_DynamicCast.h"
@@ -35,6 +43,7 @@
 #include "Kismet/KismetArrayLibrary.h"
 #include "Kismet/KismetMaterialLibrary.h"
 #include "Kismet/KismetMathLibrary.h"
+#include "Kismet/KismetRenderingLibrary.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet/KismetTextLibrary.h"
@@ -46,6 +55,8 @@
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionFontSampleParameter.h"
 #include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionSceneTexture.h"
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
@@ -75,6 +86,8 @@ constexpr TCHAR BeaconName[] = TEXT("BP_SupplyPod_Beacon");
 // Salvage uses a standalone beacon class, outside the resupply beacon hierarchy.
 constexpr TCHAR FuelBeaconPackage[] = TEXT("/Game/GameElements/Objectives/Salvage/BP_SalvageFuelCells_Beacon");
 constexpr TCHAR FuelBeaconName[] = TEXT("BP_SalvageFuelCells_Beacon");
+constexpr TCHAR PumpPlacementPackage[] = TEXT("/Game/LevelElements/Refinery/BP_Refinery_Extractor_Blueprint"); // Stock refinery placement hologram.
+constexpr TCHAR PumpPlacementName[] = TEXT("BP_Refinery_Extractor_Blueprint"); // Short name used by the stock Blueprint object.
 
 // Polling cadence and Shipping-safe receipt name.
 constexpr TCHAR PollPeriod[] = TEXT("0.10");
@@ -372,9 +385,12 @@ UBlueprint* Generate(bool bCheckHologram)
     auto* FuelBeacon = Make(AActor::StaticClass(), FuelBeaconPackage, FuelBeaconName);
     AddBeaconComponents(FuelBeacon, true);
     Save(FuelBeacon);
+    auto* PumpPlacement = Make(AActor::StaticClass(), PumpPlacementPackage, PumpPlacementName);
+    Save(PumpPlacement);
     auto* MarkerBlueprint = GenerateMarker(MakeHologramMaterial());
     if (bCheckHologram) { CheckHologram(MarkerBlueprint->GeneratedClass); }
-    const FHologramClasses Visuals{ MarkerBlueprint->GeneratedClass, Beacon->GeneratedClass, FuelBeacon->GeneratedClass };
+    const FHologramClasses Visuals{ MarkerBlueprint->GeneratedClass, Beacon->GeneratedClass, FuelBeacon->GeneratedClass,
+        PumpPlacement->GeneratedClass };
     auto* Trace = Make(USaveGame::StaticClass(), FString(Mount) + Receipt, Receipt);
     Member(Trace, TEXT("Rows"), UEdGraphSchema_K2::PC_String);
     Save(Trace);

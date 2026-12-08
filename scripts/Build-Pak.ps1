@@ -18,7 +18,8 @@ $evidenceRoot = Join-Path $root 'agent\codex'
 if ($BuildRoot) {
     # Keep Unreal's large compiler intermediates on the selected scratch drive.
     $null = New-Item -ItemType Directory -Path $BuildRoot -Force
-    Copy-Item -LiteralPath (Join-Path $sourceProject 'FSD.uproject'),(Join-Path $sourceProject 'Source') -Destination $BuildRoot -Recurse -Force
+    $projectInputs = 'FSD.uproject','Source','Config' | ForEach-Object { Join-Path $sourceProject $_ }
+    Copy-Item -LiteralPath $projectInputs -Destination $BuildRoot -Recurse -Force
     $evidenceRoot = Join-Path $BuildRoot 'BuildEvidence'
 } else {
     $BuildRoot = $sourceProject
@@ -111,6 +112,14 @@ $cookArgs = $common + @('-run=Cook', '-TargetPlatform=WindowsNoEditor',
 if ($BuildFixture) { $cookArgs += '-Map=/Game/PodLandingFixture/PLC_TestMap' }
 Invoke-LandingBuild $editor 'cook' $cookArgs
 $cookedRoot = Join-Path $cooked 'FSD'
+# A failed material compile can leave a fallback material in an otherwise valid Pak.
+if (Select-String -LiteralPath (Join-Path $run 'cook-editor.log') -SimpleMatch 'Failed to compile Material /Game/LandingCountdown/' -Quiet) {
+    throw "A Landing Countdown material failed to compile. See $run\cook-editor.log"
+}
+# The installable Pak cannot resolve a material shader from the editor project's separate library.
+if (Get-ChildItem -LiteralPath (Join-Path $cookedRoot 'Content') -File -Filter 'ShaderArchive-FSD-*.ushaderbytecode') {
+    throw 'The cook wrote a shared material shader library. Disable Share Material Shader Code in Config/DefaultGame.ini.'
+}
 $registry = Join-Path $run 'AssetRegistry.bin'
 Invoke-LandingBuild $editor 'registry' ($common + @('-run=LandingAuthor',
     "-RegistryInput=$(Join-Path $cookedRoot 'AssetRegistry.bin')", "-RegistryOutput=$registry",
@@ -118,7 +127,7 @@ Invoke-LandingBuild $editor 'registry' ($common + @('-run=LandingAuthor',
 
 # Exclude the cooked stock-path beacon fixture and all authoring tools.
 $files = [ordered]@{ 'AssetRegistry.bin' = $registry }
-foreach ($asset in 'InitCave','SG_LandingTrace','BP_LandingMarker','M_LandingHologram') {
+foreach ($asset in 'InitCave','SG_LandingTrace','BP_LandingMarker','M_LandingHologram','M_AmmoBloomWindow') {
     foreach ($extension in 'uasset','uexp') {
         $relative = "Content/$name/$asset.$extension"
         $files[$relative] = Join-Path $cookedRoot $relative

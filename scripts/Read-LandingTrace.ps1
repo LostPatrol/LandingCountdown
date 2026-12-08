@@ -34,7 +34,8 @@ foreach ($row in $rows) {
         }
         'MARKER' {
             [pscustomobject]@{Kind=$fields[0];Local=[double]$fields[1];Server=[double]$fields[2];Name=$fields[3];
-                Position=$fields[4];Display=$fields[5];Attached=if($fields.Count -gt 6){[bool]::Parse($fields[6])}}
+                Position=$fields[4];Display=$fields[5];Attached=if($fields.Count -gt 6){[bool]::Parse($fields[6])};
+                StockMask=if($fields.Count -gt 7){[bool]::Parse($fields[7])}}
         }
         'POD' {
             [pscustomobject]@{Kind=$fields[0];Local=[double]$fields[1];Server=[double]$fields[2];Name=$fields[3];
