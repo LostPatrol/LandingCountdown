@@ -127,7 +127,7 @@ Invoke-LandingBuild $editor 'registry' ($common + @('-run=LandingAuthor',
 
 # Exclude the cooked stock-path beacon fixture and all authoring tools.
 $files = [ordered]@{ 'AssetRegistry.bin' = $registry }
-foreach ($asset in 'InitCave','SG_LandingTrace','BP_LandingMarker','M_LandingHologram','M_AmmoBloomWindow') {
+foreach ($asset in 'InitCave','SG_LandingTrace','BP_LandingMarker','M_LandingHologram') {
     foreach ($extension in 'uasset','uexp') {
         $relative = "Content/$name/$asset.$extension"
         $files[$relative] = Join-Path $cookedRoot $relative

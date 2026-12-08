@@ -25,7 +25,7 @@ void AddAmmoFace(USimpleConstructionScript* SCS, USCS_Node* Root)
 }
 
 // Create a separate material instance so masking the digits cannot change the stock beacon.
-UEdGraphPin* BindAmmoMaterial(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Mesh)
+void BindAmmoMaterial(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Mesh)
 {
     auto* Source = Out(Call(Graph, UPrimitiveComponent::StaticClass(), TEXT("GetMaterial"), nullptr, Mesh));
     auto* Instance = CastTo(Graph, Source, UMaterialInstance::StaticClass());
@@ -60,7 +60,7 @@ UEdGraphPin* BindAmmoMaterial(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* M
     auto* Material = Call(Graph, UPrimitiveComponent::StaticClass(), TEXT("SetMaterial"), Pin(SetAlternateMask, TEXT("then")), Read(Graph, TEXT("AmmoFace")));
     Wire(Out(MakeMID), Material, TEXT("Material"));
     auto* SavedMask = Set(Graph, Pin(Material, TEXT("then")), TEXT("AmmoMask"), Out(MakeMask));
-    return Set(Graph, SavedMask, TEXT("AmmoMID"), Out(MakeMID));
+    Set(Graph, SavedMask, TEXT("AmmoMID"), Out(MakeMID));
 }
 
 // Flip a digit surface edge-on to keep the numerals legible on both halves of a turn.
@@ -145,9 +145,6 @@ void UpdateAmmoMaterial(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Reader,
         Wire(Out(Get), SetValue, TEXT("Value"));
         Next = Pin(SetValue, TEXT("then"));
     }
-    auto* BloomMID = Read(Graph, TEXT("AmmoBloomMID"));
-    auto* HasWindow = Branch(Graph, Next, Valid(Graph, BloomMID));
-    SetAmmoBloomAnchor(Graph, Pin(HasWindow, TEXT("then")), BloomMID);
 }
 
 // Keep drawing the local countdown if the stock beacon fades out before the pod lands.

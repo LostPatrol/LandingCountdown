@@ -131,13 +131,12 @@ UK2Node_CallFunction* SplitPosition(UEdGraph* Graph, UEdGraphPin* Location)
     return Break;
 }
 
-#include "LandingBloomWindow.inl"
 #include "LandingAmmoHologram.inl"
 #include "LandingFuelHologram.inl"
 #include "LandingPumpHologram.inl"
 
 // Bind the marker to the actual rotor after aligning it with the live projection face.
-void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* BloomWindow)
+void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self)
 {
     auto* Bind = Custom(Graph, TEXT("BindProjection"));
     auto* Parent = ProjectionArgument(Bind, TEXT("Rotor"), USceneComponent::StaticClass());
@@ -146,9 +145,6 @@ void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* Bloom
     FEdGraphPinType InsetType;
     InsetType.PinCategory = UEdGraphSchema_K2::PC_Float;
     auto* Inset = Bind->CreateUserDefinedPin(TEXT("TopInset"), InsetType, EGPD_Output);
-    FEdGraphPinType AmmoType;
-    AmmoType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
-    auto* StockAmmo = Bind->CreateUserDefinedPin(TEXT("StockAmmo"), AmmoType, EGPD_Output);
     auto* Ready = Branch(Graph, Pin(Bind, TEXT("then")), Math(Graph, TEXT("BooleanAND"), Valid(Graph, Parent), Valid(Graph, Surface)));
     auto* UseMesh = Branch(Graph, Pin(Ready, TEXT("then")), Valid(Graph, Mesh));
     auto* MarkerRoot = Out(Call(Graph, AActor::StaticClass(), TEXT("K2_GetRootComponent"), nullptr, Self));
@@ -186,9 +182,7 @@ void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* Bloom
     Pin(Attach, TEXT("bWeldSimulatedBodies"))->DefaultValue = TEXT("false");
     auto* Bound = Set(Graph, Pin(Attach, TEXT("then")), TEXT("HasProjection"), Out(Attach));
     auto* MeshBound = Set(Graph, Bound, TEXT("SourceMesh"), Mesh);
-    auto* NativeDigits = BindAmmoMaterial(Graph, MeshBound, Mesh);
-    auto* UseAmmoBloom = Branch(Graph, NativeDigits, StockAmmo);
-    EnableAmmoBloomWindow(Graph, Pin(UseAmmoBloom, TEXT("then")), BloomWindow);
+    BindAmmoMaterial(Graph, MeshBound, Mesh);
 }
 
 // Read the source material, using a private MID to expose parameters inherited by constant instances.
@@ -246,8 +240,6 @@ UBlueprint* GenerateMarker(UMaterial* Material)
     AddAmmoFace(SCS, Root);
     AddFuelDigitWidget(SCS, Root);
     AddPumpDigitMesh(SCS, Root);
-    auto* BloomWindow = MakeAmmoBloomWindow();
-    AddAmmoBloomWindow(SCS, Root);
     Member(Blueprint, TEXT("HasProjection"), UEdGraphSchema_K2::PC_Boolean);
     Member(Blueprint, TEXT("TextMID"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
     Member(Blueprint, TEXT("TintReader"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
@@ -259,7 +251,6 @@ UBlueprint* GenerateMarker(UMaterial* Material)
     Member(Blueprint, TEXT("FuelLayoutReady"), UEdGraphSchema_K2::PC_Boolean);
     Member(Blueprint, TEXT("LastPumpLabel"), UEdGraphSchema_K2::PC_String);
     Member(Blueprint, TEXT("AmmoMID"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
-    Member(Blueprint, TEXT("AmmoBloomMID"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
     Member(Blueprint, TEXT("AmmoMask"), UEdGraphSchema_K2::PC_Object, UTextureRenderTarget2D::StaticClass());
     Member(Blueprint, TEXT("LastAmmoNumber"), UEdGraphSchema_K2::PC_String);
     FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
@@ -286,7 +277,7 @@ UBlueprint* GenerateMarker(UMaterial* Material)
     auto* Update = Sequence(Graph, Pin(Tick, TEXT("then")));
     BuildTintUpdate(Graph, Pin(Update, TEXT("then_0")));
     TickAmmoFace(Graph, Pin(Update, TEXT("then_1")));
-    BuildProjectionBinding(Graph, Pin(Self, TEXT("self")), BloomWindow);
+    BuildProjectionBinding(Graph, Pin(Self, TEXT("self")));
     Save(Blueprint);
     return Blueprint;
 }
@@ -336,14 +327,13 @@ void FindBeacon(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Target, UClass*
 
 // Hand the stock rotor and visible surface to the marker, preserving the exact runtime hierarchy.
 void BindBeacon(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* MarkerActor, UEdGraphPin* Beacon,
-    UClass* BeaconClass, UClass* MarkerClass, bool bFuel, UEdGraphPin* StockAmmo = nullptr)
+    UClass* BeaconClass, UClass* MarkerClass, bool bFuel)
 {
     auto* Stock = CastTo(Graph, Beacon, BeaconClass);
     auto* Surface = Read(Graph, bFuel ? TEXT("Widget") : TEXT("Mesh_Hologram1"), BeaconClass, Stock);
     auto* Bind = Call(Graph, MarkerClass, TEXT("BindProjection"), Exec, MarkerActor);
     Wire(Read(Graph, bFuel ? TEXT("Hologram") : TEXT("RotatingScene"), BeaconClass, Stock), Bind, TEXT("Rotor"));
     Wire(Surface, Bind, TEXT("Surface"));
-    if (StockAmmo) { Wire(StockAmmo, Bind, TEXT("StockAmmo")); }
     if (!bFuel)
     {
         Wire(Surface, Bind, TEXT("TintMesh"));
@@ -427,10 +417,7 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     BindPumpPlacement(Graph, Pin(UsePlacement, TEXT("then")), Actor, Visuals.Marker, Beacon, Target);
     auto* Which = Branch(Graph, Pin(UsePlacement, TEXT("else")), Out(IsFuel));
     BindBeacon(Graph, Pin(Which, TEXT("then")), Actor, Beacon, Visuals.FuelBeacon, Visuals.Marker, true);
-    auto* IsAmmo = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
-    Wire(PodName, IsAmmo, TEXT("SourceString"));
-    Pin(IsAmmo, TEXT("InPrefix"))->DefaultValue = TEXT("BP_SupplyPod_Ammo_C");
-    BindBeacon(Graph, Pin(Which, TEXT("else")), Actor, Beacon, Visuals.SupplyBeacon, Visuals.Marker, false, Out(IsAmmo));
+    BindBeacon(Graph, Pin(Which, TEXT("else")), Actor, Beacon, Visuals.SupplyBeacon, Visuals.Marker, false);
 
     auto* Printed = Call(Graph, UKismetTextLibrary::StaticClass(), TEXT("Conv_TextToString"));
     Wire(Read(Graph, TEXT("Text"), UTextRenderComponent::StaticClass(), Front), Printed, TEXT("InText"));
