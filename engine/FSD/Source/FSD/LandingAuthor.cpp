@@ -3,9 +3,12 @@
 #include "StockPods.h"
 
 #include "AssetRegistry/AssetRegistryState.h"
+#include "Blueprint/SlateBlueprintLibrary.h"
+#include "Blueprint/WidgetLayoutLibrary.h"
 #include "Blueprint/WidgetTree.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
 #include "Components/PointLightComponent.h"
 #include "Components/PostProcessComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -17,6 +20,7 @@
 #include "Engine/Font.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "EngineUtils.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/SaveGame.h"
 #include "HAL/FileManager.h"
@@ -62,6 +66,8 @@
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Modules/ModuleManager.h"
+#include "Rendering/DrawElements.h"
+#include "Interfaces/ISlateNullRendererModule.h"
 #include "Components/BoxComponent.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -70,8 +76,25 @@
 #include "GameFramework/PlayerStart.h"
 #include "GameFramework/WorldSettings.h"
 #include "UObject/StructOnScope.h"
+#include "Input/HittestGrid.h"
+#include "Types/PaintArgs.h"
+#include "Widgets/SWindow.h"
 
 IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, FSD, "FSD");
+
+// Reproduce the stock one-line layout with empty space above the text.
+bool ULandingFuelProjectionFixture::Initialize()
+{
+    if (!Super::Initialize()) { return false; }
+    auto* Panel = WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass());
+    WidgetTree->RootWidget = Panel;
+    auto* Text = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("TextBlock_0"));
+    Text->SetText(FText::AsCultureInvariant(TEXT("35 m")));
+    auto* TextSlot = Panel->AddChildToCanvas(Text);
+    TextSlot->SetPosition(FVector2D(70.0f, 130.0f));
+    TextSlot->SetSize(FVector2D(160.0f, 24.0f));
+    return true;
+}
 
 namespace
 {

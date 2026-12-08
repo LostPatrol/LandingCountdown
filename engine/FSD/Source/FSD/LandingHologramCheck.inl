@@ -24,12 +24,32 @@ void CheckBind(AActor* MarkerActor, USceneComponent* Rotor, UPrimitiveComponent*
     check(Inset);
     Inset->SetPropertyValue_InContainer(Params, Mesh ? FCString::Atof(MeshTopInset) : 0.0f);
     MarkerActor->ProcessEvent(Bind, Params);
-    check(MarkerActor->GetRootComponent()->GetAttachParent() == Rotor);
+    check(MarkerActor->GetRootComponent()->GetAttachParent() == (Mesh ? Rotor : Surface));
+}
+
+// Advance layout without a GPU render target in the editor commandlet.
+void PaintFuelCheck(const TSharedRef<SWidget>& Slate, const FVector2D& Size)
+{
+    Slate->SlatePrepass();
+    FHittestGrid Grid;
+    Grid.SetHittestArea(FVector2D::ZeroVector, Size);
+    const FPaintArgs Args(nullptr, Grid, FVector2D::ZeroVector, 0.0, 0.0f);
+    const auto Window = SNew(SWindow).ClientSize(Size);
+    FSlateWindowElementList Elements(Window);
+    Slate->Paint(Args, FGeometry::MakeRoot(Size, FSlateLayoutTransform()), FSlateRect(0, 0, Size.X, Size.Y),
+        Elements, 0, FWidgetStyle(), true);
 }
 
 // Assert the glyph has floor clearance, aligned faces, and the live source color.
 void CheckHologram(UClass* MarkerClass)
 {
+    // Commandlets skip Slate startup. The null renderer lets the fuel fixture arrange and paint widgets headlessly.
+    if (!FSlateApplication::IsInitialized())
+    {
+        FSlateApplication::Create();
+        auto& RendererModule = FModuleManager::LoadModuleChecked<ISlateNullRendererModule>(TEXT("SlateNullRenderer"));
+        check(FSlateApplication::Get().InitializeRenderer(RendererModule.CreateSlateNullRenderer(), true));
+    }
     auto* World = UWorld::CreateWorld(EWorldType::Game, false);
     World->InitializeActorsForPlay(FURL());
     auto* Beacon = World->SpawnActor<AActor>();
@@ -98,42 +118,69 @@ void CheckHologram(UClass* MarkerClass)
         check(FMath::IsNearlyEqual(MarkerMID->K2_GetScalarParameterValue(TEXT("Glow")), Style.Glow));
     }
 
-    // Model the stock fuel canvas and vary its text color independently of the point light.
+    // The fuel label uses the source text geometry, even with canvas padding and an off-center pivot.
     auto* FuelMarker = World->SpawnActor<AActor>(MarkerClass);
     FuelMarker->DispatchBeginPlay();
-    auto* FuelMID = CastChecked<UMaterialInstanceDynamic>(CheckedObjectField(MarkerClass, TEXT("TextMID"))
-        ->GetObjectPropertyValue_InContainer(FuelMarker));
     auto* Widget = NewObject<UWidgetComponent>(Beacon, TEXT("FuelProjection"));
     Widget->SetupAttachment(Rotor);
+    const FVector2D DrawSize(400.0f, 280.0f);
+    const FVector2D Pivot(0.25f, 0.65f);
+    Widget->SetDrawSize(DrawSize);
+    Widget->SetPivot(Pivot);
+    Widget->SetRelativeScale3D(FVector(1.0f, 0.6f, 0.5f));
     Widget->RegisterComponent();
-    auto* FuelDisplay = NewObject<ULandingFuelProjectionFixture>(World);
-    FuelDisplay->WidgetTree = NewObject<UWidgetTree>(FuelDisplay);
-    auto* Panel = FuelDisplay->WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass());
-    FuelDisplay->WidgetTree->RootWidget = Panel;
-    auto* FuelText = FuelDisplay->WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("TextBlock_0"));
-    Panel->AddChild(FuelText);
+    auto* FuelDisplay = CreateWidget<ULandingFuelProjectionFixture>(World, ULandingFuelProjectionFixture::StaticClass());
+    auto* FuelText = CastChecked<UTextBlock>(FuelDisplay->WidgetTree->FindWidget(TEXT("TextBlock_0")));
     Widget->SetWidget(FuelDisplay);
     CheckBind(FuelMarker, Rotor, Widget, nullptr);
-    check(FuelMarker->IsHidden());
-    const FLinearColor WidgetTint(0.65f, 0.85f, 1.0f); // Make the parent widget's multiplier observable too.
+    auto* FuelDigits = CastChecked<UWidgetComponent>(CheckedObjectField(MarkerClass, TEXT("FuelDigitWidget"))
+        ->GetObjectPropertyValue_InContainer(FuelMarker));
+    auto* FuelLabel = CastChecked<UTextRenderComponent>(CheckedObjectField(MarkerClass, TEXT("FrontDigits"))
+        ->GetObjectPropertyValue_InContainer(FuelMarker));
+    FuelLabel->SetText(FText::AsCultureInvariant(TEXT("8")));
+    FuelMarker->Tick(1.0f / 60.0f);
+    check(FuelMarker->IsHidden() && !FuelDigits->IsVisible() && !FuelLabel->IsVisible());
+
+    const FLinearColor WidgetTint(0.65f, 0.85f, 1.0f);
     FuelDisplay->SetColorAndOpacity(WidgetTint);
     Light->SetLightColor(FLinearColor::Red);
     FuelText->SetColorAndOpacity(FSlateColor(FLinearColor::Green));
+    const auto SourceSlate = FuelDisplay->TakeWidget();
+    for (const FVector2D TextPosition : { FVector2D(70.0f, 130.0f), FVector2D(106.0f, 182.0f) })
+    {
+        CastChecked<UCanvasPanelSlot>(FuelText->Slot)->SetPosition(TextPosition);
+        PaintFuelCheck(SourceSlate, DrawSize);
+        Rotor->AddLocalRotation(FRotator(0.0f, 40.0f, 0.0f));
+        FuelMarker->Tick(1.0f / 60.0f);
+        const FVector2D Offset = DrawSize * Pivot - TextPosition - FVector2D(80.0f, 0.0f);
+        const FVector Expected = Widget->GetComponentTransform().TransformPosition(FVector(0.0f, Offset.X, Offset.Y))
+            + Widget->GetUpVector() * FCString::Atof(ProjectionGap);
+        check(!FuelMarker->IsHidden() && FuelDigits->IsVisible());
+        check(FuelDigits->GetComponentLocation().Equals(Expected, 0.05f));
+    }
+    auto* DigitDisplay = FuelDigits->GetUserWidgetObject();
+    auto* DigitText = CastChecked<UTextBlock>(DigitDisplay->WidgetTree->FindWidget(TEXT("TextBlock_0")));
+    const auto* DigitSlot = CastChecked<UCanvasPanelSlot>(DigitText->Slot);
+    check(DigitText->GetText().ToString() == TEXT("8") && DigitText->ColorAndOpacity.GetSpecifiedColor().Equals(FLinearColor::Green));
+    check(DigitDisplay->ColorAndOpacity.Equals(WidgetTint));
+    check(DigitSlot->GetAnchors().Minimum == FuelDigits->GetPivot() && DigitSlot->GetAlignment() == FuelDigits->GetPivot());
+    const auto DigitSlate = DigitDisplay->TakeWidget();
+    PaintFuelCheck(DigitSlate, DrawSize);
+    const FGeometry& DigitGeometry = DigitText->GetCachedGeometry();
+    const auto DigitSize = DigitGeometry.GetLocalSize();
+    const auto BottomCenter = DigitGeometry.LocalToAbsolute(FVector2D(DigitSize.X * 0.5f, DigitSize.Y));
+    check(DigitSize.X > 0.0f && DigitSize.Y > 0.0f);
+    check(DigitDisplay->GetCachedGeometry().AbsoluteToLocal(BottomCenter).Equals(DrawSize * FuelDigits->GetPivot(), 1.0f));
+    Widget->DestroyComponent();
     FuelMarker->Tick(1.0f / 60.0f);
-    check(!FuelMarker->IsHidden() && FuelMID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(FLinearColor::Green * WidgetTint));
-    Light->SetLightColor(FLinearColor::Yellow);
-    FuelMarker->Tick(1.0f / 60.0f);
-    check(FuelMID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(FLinearColor::Green * WidgetTint));
-    FuelText->SetColorAndOpacity(FSlateColor(FLinearColor::Blue));
-    FuelMarker->Tick(1.0f / 60.0f);
-    check(FuelMID->K2_GetVectorParameterValue(TEXT("Tint")).Equals(FLinearColor::Blue * WidgetTint));
-    check(FVector::DotProduct(FuelMarker->GetActorForwardVector(), Widget->GetForwardVector()) > 0.999f);
+    check(FuelMarker->IsHidden() && !FuelDigits->IsVisible());
+    check(!FindFProperty<FBoolProperty>(MarkerClass, TEXT("HasProjection"))->GetPropertyValue_InContainer(FuelMarker));
 
     const FTransform BeforeDestroy = MarkerActor->GetActorTransform();
     Beacon->Destroy();
     check(IsValid(MarkerActor) && MarkerActor->GetActorTransform().Equals(BeforeDestroy, 0.01f));
     World->DestroyWorld(false);
-    UE_LOG(LogTemp, Display, TEXT("PLC_HOLOGRAM_VERIFIED digits, clearance, shared 360-degree phase, live material/UMG tint, independent point light, beacon teardown"));
+    UE_LOG(LogTemp, Display, TEXT("PLC_HOLOGRAM_VERIFIED clearance, rotation, tint, fuel layout and beacon teardown"));
 }
 
 // Reproduce the expanded pod routes with stock asset names, curve endpoints, and material tints.
@@ -188,6 +235,15 @@ void CheckAdditionalPods(UClass* ObserverClass, const FHologramClasses& Visuals)
         World->SpawnActor<AActor>(Visuals.SupplyBeacon, Target, FRotator::ZeroRotator);
     }
 
+    const FVector FuelTarget(4800.0f, 0.0f, 0.0f); // Keep the late fuel beacon outside the mesh cases.
+    FActorSpawnParameters FuelParams;
+    FuelParams.Name = TEXT("BP_Salvage_FuelPod_C_LateBeaconCheck");
+    auto* FuelPod = World->SpawnActor<ARessuplyPod>(ARessuplyPod::StaticClass(), FuelTarget, FRotator::ZeroRotator, FuelParams);
+    FuelPod->TargetLocation = FuelTarget;
+    FuelPod->State = ERessuplyPodState::Dropping;
+    FuelPod->TargetDropTime = Pods[0]->TargetDropTime;
+    FuelPod->DropCurve = Pods[0]->DropCurve;
+
     // Advance the fixture in short steps and drive progress from the world clock after tick clamping.
     constexpr int32 SampleSteps = 5;
     constexpr float StepSeconds = 0.10f;
@@ -197,16 +253,20 @@ void CheckAdditionalPods(UClass* ObserverClass, const FHologramClasses& Visuals)
     const float Progress = World->GetTimeSeconds() - Start;
     check(Progress >= 0.4f && Progress < 1.0f);
     for (auto* Pod : Pods) { Pod->ServerDropProgress = Progress; }
+    FuelPod->ServerDropProgress = Progress;
     Observer->ProcessEvent(Poll, nullptr);
 
     // The stock signals may replicate later than the pods. Generic decoys must stay unused.
     int32 WaitingMarkers = 0;
+    AActor* WaitingFuel = nullptr;
     for (TActorIterator<AActor> It(World, Visuals.Marker); It; ++It)
     {
         check(It->IsHidden() && !It->GetRootComponent()->GetAttachParent());
+        if (FMath::IsNearlyEqual(It->GetActorLocation().X, FuelTarget.X)) { WaitingFuel = *It; }
         ++WaitingMarkers;
     }
-    check(WaitingMarkers == UE_ARRAY_COUNT(Cases));
+    check(WaitingMarkers == UE_ARRAY_COUNT(Cases) + 1 && WaitingFuel);
+    auto* FuelBeacon = World->SpawnActor<AActor>(Visuals.FuelBeacon, FuelTarget, FRotator::ZeroRotator);
     for (const auto& Case : Cases)
     {
         FActorSpawnParameters Params;
@@ -223,10 +283,13 @@ void CheckAdditionalPods(UClass* ObserverClass, const FHologramClasses& Visuals)
         Rotors.Add(Rotor);
     }
     Observer->ProcessEvent(Poll, nullptr);
+    auto* FuelSurface = CheckedObjectField(Visuals.FuelBeacon, TEXT("Widget"))->GetObjectPropertyValue_InContainer(FuelBeacon);
+    check(WaitingFuel->IsHidden() && WaitingFuel->GetRootComponent()->GetAttachParent() == FuelSurface);
     TSet<int32> Checked;
     for (TActorIterator<AActor> It(World, Visuals.Marker); It; ++It)
     {
         auto* MarkerActor = *It;
+        if (MarkerActor == WaitingFuel) { continue; }
         const int32 Index = Rotors.IndexOfByKey(MarkerActor->GetRootComponent()->GetAttachParent());
         check(Index != INDEX_NONE && !Checked.Contains(Index));
         Checked.Add(Index);
@@ -244,6 +307,7 @@ void CheckAdditionalPods(UClass* ObserverClass, const FHologramClasses& Visuals)
     }
     check(Checked.Num() == UE_ARRAY_COUNT(Cases));
     for (auto* Pod : Pods) { Pod->State = ERessuplyPodState::Landed; }
+    FuelPod->State = ERessuplyPodState::Landed;
     Observer->ProcessEvent(Poll, nullptr);
     TActorIterator<AActor> Remaining(World, Visuals.Marker);
     check(!Remaining);

@@ -10,6 +10,10 @@ UCLASS()
 class ULandingFuelProjectionFixture : public UUserWidget
 {
     GENERATED_BODY()
+
+public:
+    // Give the source and its local clone the same native Canvas and text slot.
+    bool Initialize() override;
 };
 
 UCLASS()

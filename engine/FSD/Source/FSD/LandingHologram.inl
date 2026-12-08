@@ -150,6 +150,12 @@ void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* Bloom
     AmmoType.PinCategory = UEdGraphSchema_K2::PC_Boolean;
     auto* StockAmmo = Bind->CreateUserDefinedPin(TEXT("StockAmmo"), AmmoType, EGPD_Output);
     auto* Ready = Branch(Graph, Pin(Bind, TEXT("then")), Math(Graph, TEXT("BooleanAND"), Valid(Graph, Parent), Valid(Graph, Surface)));
+    auto* UseMesh = Branch(Graph, Pin(Ready, TEXT("then")), Valid(Graph, Mesh));
+    auto* MarkerRoot = Out(Call(Graph, AActor::StaticClass(), TEXT("K2_GetRootComponent"), nullptr, Self));
+    auto* Widget = CastTo(Graph, Surface, UWidgetComponent::StaticClass());
+    auto* UseWidget = Branch(Graph, Pin(UseMesh, TEXT("else")), Valid(Graph, Widget));
+    BindFuelProjection(Graph, Pin(UseWidget, TEXT("then")), Self, MarkerRoot, Widget);
+
     auto* Bounds = Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("GetComponentBounds"));
     Wire(Surface, Bounds, TEXT("Component"));
     auto* Origin = SplitPosition(Graph, Pin(Bounds, TEXT("Origin")));
@@ -164,18 +170,13 @@ void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* Bloom
     auto* Top = Math(Graph, TEXT("Add_FloatFloat"), Pin(Origin, TEXT("Z")), VisibleHeight);
     Wire(Math(Graph, TEXT("Add_FloatFloat"), Top, nullptr, ProjectionGap), Position, TEXT("Z"));
 
-    // The stock mesh is a plane with local +Z as its normal. Fuel uses a widget facing local +X.
+    // The stock mesh is a plane with local +Z as its normal.
     auto* Facing = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("MakeRotFromXZ"));
     Wire(Out(Call(Graph, USceneComponent::StaticClass(), TEXT("GetUpVector"), nullptr, Surface)), Facing, TEXT("X"));
     Wire(Out(Call(Graph, USceneComponent::StaticClass(), TEXT("GetUpVector"), nullptr, Parent)), Facing, TEXT("Z"));
-    auto* Rotation = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectRotator"));
-    Wire(Out(Facing), Rotation, TEXT("A"));
-    Wire(Out(Call(Graph, USceneComponent::StaticClass(), TEXT("K2_GetComponentRotation"), nullptr, Surface)), Rotation, TEXT("B"));
-    Wire(Valid(Graph, Mesh), Rotation, TEXT("bPickA"));
-    auto* Move = Call(Graph, AActor::StaticClass(), TEXT("K2_SetActorLocationAndRotation"), Pin(Ready, TEXT("then")), Self);
+    auto* Move = Call(Graph, AActor::StaticClass(), TEXT("K2_SetActorLocationAndRotation"), Pin(UseMesh, TEXT("then")), Self);
     Wire(Out(Position), Move, TEXT("NewLocation"));
-    Wire(Out(Rotation), Move, TEXT("NewRotation"));
-    auto* MarkerRoot = Out(Call(Graph, AActor::StaticClass(), TEXT("K2_GetRootComponent"), nullptr, Self));
+    Wire(Out(Facing), Move, TEXT("NewRotation"));
     auto* Attach = Call(Graph, USceneComponent::StaticClass(), TEXT("K2_AttachToComponent"), Pin(Move, TEXT("then")), MarkerRoot);
     Wire(Parent, Attach, TEXT("Parent"));
     for (const auto* Rule : { TEXT("LocationRule"), TEXT("RotationRule"), TEXT("ScaleRule") })
@@ -184,39 +185,10 @@ void BuildProjectionBinding(UEdGraph* Graph, UEdGraphPin* Self, UMaterial* Bloom
     }
     Pin(Attach, TEXT("bWeldSimulatedBodies"))->DefaultValue = TEXT("false");
     auto* Bound = Set(Graph, Pin(Attach, TEXT("then")), TEXT("HasProjection"), Out(Attach));
-    auto* UseMesh = Branch(Graph, Bound, Valid(Graph, Mesh));
-    auto* MeshBound = Set(Graph, Pin(UseMesh, TEXT("then")), TEXT("SourceMesh"), Mesh);
+    auto* MeshBound = Set(Graph, Bound, TEXT("SourceMesh"), Mesh);
     auto* NativeDigits = BindAmmoMaterial(Graph, MeshBound, Mesh);
     auto* UseAmmoBloom = Branch(Graph, NativeDigits, StockAmmo);
     EnableAmmoBloomWindow(Graph, Pin(UseAmmoBloom, TEXT("then")), BloomWindow);
-    auto* Widget = CastTo(Graph, Surface, UWidgetComponent::StaticClass());
-    auto* UseWidget = Branch(Graph, Pin(UseMesh, TEXT("else")), Valid(Graph, Widget));
-    auto* BoundWidget = Set(Graph, Pin(UseWidget, TEXT("then")), TEXT("SourceWidget"), Widget);
-    auto* AwaitColor = Call(Graph, AActor::StaticClass(), TEXT("SetActorHiddenInGame"), BoundWidget, Self);
-    Pin(AwaitColor, TEXT("bNewHidden"))->DefaultValue = TEXT("true"); // Avoid a frame with the generic tint.
-}
-
-// Copy the fuel widget's text color multiplied by its user widget tint.
-void UpdateWidgetTint(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* TextMID)
-{
-    auto* WidgetComponent = Read(Graph, TEXT("SourceWidget"));
-    auto* HasComponent = Branch(Graph, Exec, Valid(Graph, WidgetComponent));
-    auto* Widget = Out(Call(Graph, UWidgetComponent::StaticClass(), TEXT("GetUserWidgetObject"), nullptr, WidgetComponent));
-    auto* FoundText = Pin(HasComponent, TEXT("then"));
-    auto* Text = FuelWidgetText(Graph, FoundText, Widget);
-    auto* Color = Node<UK2Node_BreakStruct>(Graph);
-    Color->StructType = FSlateColor::StaticStruct();
-    Color->bMadeAfterOverridePinRemoval = true;
-    Color->AllocateDefaultPins();
-    Wire(Read(Graph, TEXT("ColorAndOpacity"), UTextBlock::StaticClass(), Text), Color, TEXT("SlateColor"));
-    auto* Tint = Math(Graph, TEXT("Multiply_LinearColorLinearColor"), Pin(Color, TEXT("SpecifiedColor")),
-        Read(Graph, TEXT("ColorAndOpacity"), UUserWidget::StaticClass(), Widget));
-    auto* SetTint = Call(Graph, UMaterialInstanceDynamic::StaticClass(), TEXT("SetVectorParameterValue"), FoundText, TextMID);
-    Pin(SetTint, TEXT("ParameterName"))->DefaultValue = TEXT("Tint");
-    Wire(Tint, SetTint, TEXT("Value"));
-    auto* Show = Call(Graph, AActor::StaticClass(), TEXT("SetActorHiddenInGame"), Pin(SetTint, TEXT("then")));
-    Pin(Show, TEXT("bNewHidden"))->DefaultValue = TEXT("false");
-    UpdateFuelDigits(Graph, Pin(Show, TEXT("then")), WidgetComponent, Widget, Text);
 }
 
 // Read the source material, using a private MID to expose parameters inherited by constant instances.
@@ -259,7 +231,7 @@ void BuildTintUpdate(UEdGraph* Graph, UEdGraphPin* Start)
     Pin(Show, TEXT("bNewHidden"))->DefaultValue = TEXT("false");
     UpdateAmmoMaterial(Graph, Pin(Show, TEXT("then")), Reader, Out(ReadTint), Out(ReadGlow));
 
-    UpdateWidgetTint(Graph, Pin(FromMesh, TEXT("else")), TextMID);
+    TickFuelProjection(Graph, Pin(FromMesh, TEXT("else")));
 }
 
 // Generate the local marker actor, its stock binding event, and the frame-by-frame tint copy.
@@ -283,6 +255,8 @@ UBlueprint* GenerateMarker(UMaterial* Material)
     Member(Blueprint, TEXT("SourceMesh"), UEdGraphSchema_K2::PC_Object, UStaticMeshComponent::StaticClass());
     Member(Blueprint, TEXT("SourceWidget"), UEdGraphSchema_K2::PC_Object, UWidgetComponent::StaticClass());
     Member(Blueprint, TEXT("FuelDigitText"), UEdGraphSchema_K2::PC_Object, UTextBlock::StaticClass());
+    Member(Blueprint, TEXT("FuelProjection"), UEdGraphSchema_K2::PC_Boolean);
+    Member(Blueprint, TEXT("FuelLayoutReady"), UEdGraphSchema_K2::PC_Boolean);
     Member(Blueprint, TEXT("LastPumpLabel"), UEdGraphSchema_K2::PC_String);
     Member(Blueprint, TEXT("AmmoMID"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
     Member(Blueprint, TEXT("AmmoBloomMID"), UEdGraphSchema_K2::PC_Object, UMaterialInstanceDynamic::StaticClass());
@@ -395,6 +369,9 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     auto* Graph = Probe.Graph;
     auto* PodName = Name(Graph, Pod);
     auto* RequiredPrefix = ExpectedBeacon(Graph, PodName);
+    auto* IsFuel = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
+    Wire(PodName, IsFuel, TEXT("SourceString"));
+    Pin(IsFuel, TEXT("InPrefix"))->DefaultValue = TEXT("BP_Salvage_FuelPod");
     auto* Run = Sequence(Graph, Exec);
     auto* Existing = Branch(Graph, Pin(Run, TEXT("then_0")), Valid(Graph, Marker(Graph, Pod)));
     auto* Transform = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("MakeTransform"));
@@ -409,7 +386,8 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     auto* PrefixLength = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("Len"));
     Wire(RequiredPrefix, PrefixLength, TEXT("S"));
     auto* Visibility = Call(Graph, AActor::StaticClass(), TEXT("SetActorHiddenInGame"), Pin(Spawn, TEXT("then")), Out(Spawn));
-    Wire(Math(Graph, TEXT("Greater_IntInt"), Out(PrefixLength), nullptr, TEXT("0")), Visibility, TEXT("bNewHidden"));
+    auto* Specialized = Math(Graph, TEXT("Greater_IntInt"), Out(PrefixLength), nullptr, TEXT("0"));
+    Wire(Math(Graph, TEXT("BooleanOR"), Specialized, Out(IsFuel)), Visibility, TEXT("bNewHidden"));
     EditMarker(Graph, Pin(Visibility, TEXT("then")), Pod, Out(Spawn));
 
     auto* Actor = CastTo(Graph, Marker(Graph, Pod), Visuals.Marker);
@@ -438,9 +416,6 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     auto* Radius = Call(Graph, UKismetSystemLibrary::StaticClass(), TEXT("MakeLiteralFloat"));
     Pin(Radius, TEXT("Value"))->DefaultValue = BeaconMatchRadiusSquared;
     auto* Select = Sequence(Graph, Set(Graph, Pin(Reset, TEXT("then")), TEXT("NearestBeaconDistSquared"), Out(Radius)));
-    auto* IsFuel = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
-    Wire(PodName, IsFuel, TEXT("SourceString"));
-    Pin(IsFuel, TEXT("InPrefix"))->DefaultValue = TEXT("BP_Salvage_FuelPod");
     auto* Family = Branch(Graph, Pin(Select, TEXT("then_0")), Out(IsFuel));
     FindBeacon(Graph, Pin(Family, TEXT("then")), Target, Visuals.FuelBeacon);
     auto* Pump = Branch(Graph, Pin(Family, TEXT("else")), Out(IsPump));
@@ -451,10 +426,10 @@ void Draw(const FProbe& Probe, UEdGraphPin* Exec, UEdGraphPin* Pod, UEdGraphPin*
     auto* UsePlacement = Branch(Graph, Pin(Found, TEXT("then")), Out(IsPump));
     BindPumpPlacement(Graph, Pin(UsePlacement, TEXT("then")), Actor, Visuals.Marker, Beacon, Target);
     auto* Which = Branch(Graph, Pin(UsePlacement, TEXT("else")), Out(IsFuel));
+    BindBeacon(Graph, Pin(Which, TEXT("then")), Actor, Beacon, Visuals.FuelBeacon, Visuals.Marker, true);
     auto* IsAmmo = Call(Graph, UKismetStringLibrary::StaticClass(), TEXT("StartsWith"));
     Wire(PodName, IsAmmo, TEXT("SourceString"));
     Pin(IsAmmo, TEXT("InPrefix"))->DefaultValue = TEXT("BP_SupplyPod_Ammo_C");
-    BindBeacon(Graph, Pin(Which, TEXT("then")), Actor, Beacon, Visuals.FuelBeacon, Visuals.Marker, true);
     BindBeacon(Graph, Pin(Which, TEXT("else")), Actor, Beacon, Visuals.SupplyBeacon, Visuals.Marker, false, Out(IsAmmo));
 
     auto* Printed = Call(Graph, UKismetTextLibrary::StaticClass(), TEXT("Conv_TextToString"));
